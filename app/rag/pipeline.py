@@ -1,19 +1,31 @@
 
 import json
 from pathlib import Path
+from uuid import UUID
 
 from langchain_community.vectorstores import FAISS
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
 
-from app.config import settings, INDEX_DIR
+from app.config import settings, get_workspace_dirs
 from app.rag.ingestion import extract_pdf_pages, split_documents
 from app.rag.llm import get_llm, SYSTEM_PROMPT
 from app.rag.metrics import analyze_information_gain
 
 
-_vector_store: FAISS | None = None
+# Embeddings are safe to share: they contain no user document data.
 _embeddings: HuggingFaceEmbeddings | None = None
+
+# Each workspace gets its own in-memory vector store.
+_vector_stores: dict[str, FAISS] = {}
+
+
+def validate_workspace_id(workspace_id: str) -> str:
+    """Validate and normalize a workspace UUID."""
+    try:
+        return str(UUID(workspace_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid workspace ID.") from exc
 
 
 def get_embeddings():
@@ -181,13 +193,34 @@ def validate_structured_dataset(dataset: dict) -> None:
                 )
 
 
-def build_index(pdf_paths: list[Path]) -> dict:
-    global _vector_store
+def build_index(
+    pdf_paths: list[Path],
+    workspace_id: str,
+) -> dict:
+    """Build and save a FAISS index for one workspace."""
+
+    workspace_id = validate_workspace_id(workspace_id)
+    upload_dir, index_dir = get_workspace_dirs(workspace_id)
 
     all_pages: list[Document] = []
+    safe_paths = []
 
     for path in pdf_paths:
-        all_pages.extend(extract_pdf_pages(path))
+        resolved_path = Path(path).resolve()
+
+        # Do not allow indexing files outside this workspace.
+        try:
+            resolved_path.relative_to(upload_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(
+                "A PDF is outside the current workspace."
+            ) from exc
+
+        if not resolved_path.is_file():
+            raise ValueError(f"PDF file not found: {resolved_path.name}")
+
+        safe_paths.append(resolved_path)
+        all_pages.extend(extract_pdf_pages(resolved_path))
 
     if not all_pages:
         raise ValueError(
@@ -196,10 +229,15 @@ def build_index(pdf_paths: list[Path]) -> dict:
 
     chunks = split_documents(all_pages)
 
-    _vector_store = FAISS.from_documents(chunks, get_embeddings())
+    if not chunks:
+        raise ValueError("No text chunks were created from the PDFs.")
 
-    INDEX_DIR.mkdir(parents=True, exist_ok=True)
-    _vector_store.save_local(str(INDEX_DIR))
+    vector_store = FAISS.from_documents(chunks, get_embeddings())
+
+    index_dir.mkdir(parents=True, exist_ok=True)
+    vector_store.save_local(str(index_dir))
+
+    _vector_stores[workspace_id] = vector_store
 
     return {
         "indexed_files": sorted(
@@ -210,25 +248,34 @@ def build_index(pdf_paths: list[Path]) -> dict:
     }
 
 
-def load_index():
-    global _vector_store
+def load_index(workspace_id: str):
+    """Load only the FAISS index belonging to this workspace."""
 
-    if _vector_store is None and (INDEX_DIR / "index.faiss").exists():
-        _vector_store = FAISS.load_local(
-            str(INDEX_DIR),
-            get_embeddings(),
-            allow_dangerous_deserialization=True,
-        )
+    workspace_id = validate_workspace_id(workspace_id)
 
-    return _vector_store
+    if workspace_id not in _vector_stores:
+        _, index_dir = get_workspace_dirs(workspace_id)
+
+        if (index_dir / "index.faiss").exists():
+            _vector_stores[workspace_id] = FAISS.load_local(
+                str(index_dir),
+                get_embeddings(),
+                allow_dangerous_deserialization=True,
+            )
+
+    return _vector_stores.get(workspace_id)
 
 
-def retrieve(question: str, top_k: int = 8):
-    store = load_index()
+def retrieve(
+    question: str,
+    workspace_id: str,
+    top_k: int = 8,
+):
+    store = load_index(workspace_id)
 
     if store is None:
         raise ValueError(
-            "No index found. Upload PDFs and index documents first."
+            "No index found for this workspace. Upload PDFs and index documents first."
         )
 
     return store.similarity_search_with_score(question, k=top_k)
@@ -236,14 +283,12 @@ def retrieve(question: str, top_k: int = 8):
 
 def analyze_document_information_gain(
     question: str,
+    workspace_id: str,
     top_k: int = 8,
 ) -> dict:
-    """
-    Extract a dataset from retrieved PDF passages,
-    validate it, and calculate entropy and information gain using Python.
-    """
+    """Extract a dataset from retrieved PDF passages and calculate information gain."""
 
-    results = retrieve(question, top_k)
+    results = retrieve(question, workspace_id, top_k)
 
     if not results:
         raise ValueError("No relevant document passages were retrieved.")
@@ -270,7 +315,6 @@ def analyze_document_information_gain(
     context = "\n\n".join(context_parts)
 
     dataset = extract_structured_dataset(context)
-
     validate_structured_dataset(dataset)
 
     analysis = analyze_information_gain(
@@ -286,8 +330,12 @@ def analyze_document_information_gain(
     }
 
 
-def answer_question(question: str, top_k: int = 8) -> dict:
-    results = retrieve(question, top_k)
+def answer_question(
+    question: str,
+    workspace_id: str,
+    top_k: int = 8,
+) -> dict:
+    results = retrieve(question, workspace_id, top_k)
 
     if not results:
         return {
@@ -316,7 +364,7 @@ def answer_question(question: str, top_k: int = 8) -> dict:
 
     prompt = (
         f"Question: {question}\n\n"
-        f"Retrieved document context:\n\n"
+        "Retrieved document context:\n\n"
         f"{'\n\n'.join(context_parts)}\n\n"
         "Write an answer grounded only in this context. Include inline citations."
     )
@@ -326,6 +374,7 @@ def answer_question(question: str, top_k: int = 8) -> dict:
         ("human", prompt + """
 
 Formatting rules:
+
 - Return clean Markdown, never a Python list or raw object representation.
 - For tables, put each record on one row.
 - Cite each complete row once, at the end of the row.
