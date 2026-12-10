@@ -1,0 +1,6 @@
+[
+  {
+    "question": "Replace this with a question answered by your uploaded PDF.",
+    "relevant_sources": ["your_document.pdf"]
+  }
+]
