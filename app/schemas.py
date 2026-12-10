@@ -8,7 +8,7 @@ class IndexResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=3, max_length=2000)
-    top_k: int = Field(default=4, ge=1, le=10)
+    top_k: int = Field(default=8, ge=1, le=10)
 
 class Source(BaseModel):
     filename: str

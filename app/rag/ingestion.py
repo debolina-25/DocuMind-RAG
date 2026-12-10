@@ -1,5 +1,5 @@
 from pathlib import Path
-import fitz
+import pymupdf
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.config import settings
@@ -7,7 +7,7 @@ from app.config import settings
 def extract_pdf_pages(pdf_path: Path) -> list[Document]:
     """Extract text page-by-page and preserve 1-based PDF page numbers."""
     documents: list[Document] = []
-    with fitz.open(pdf_path) as pdf:
+    with pymupdf.open(pdf_path) as pdf:
         for page_number, page in enumerate(pdf, start=1):
             text = page.get_text("text").strip()
             if text:
